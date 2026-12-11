@@ -1,5 +1,6 @@
 package io.horizontalsystems.thorchainkit.network
 
+import io.horizontalsystems.thorchainkit.crypto.Bech32
 import io.horizontalsystems.thorchainkit.models.AssetResolver
 import io.horizontalsystems.thorchainkit.models.CoinTransfer
 import io.horizontalsystems.thorchainkit.models.CosmosAssetResolver
@@ -22,6 +23,8 @@ class CosmosHistoryProvider(
         limit: Int,
         nextPageToken: String?
     ): HistoryPage {
+        requireSafeQueryAddress(address)
+
         val cursor = parseCursor(nextPageToken)
             ?: return HistoryPage(transactions = emptyList(), nextPageToken = null, rawCount = 0)
 
@@ -78,16 +81,18 @@ class CosmosHistoryProvider(
         address: String,
         txHash: String
     ): List<Transaction> {
-        val response = thornodeApiProvider.fetchTransactionByHashResponse(txHash) ?: return emptyList()
-        val txResponse = response.txResponse ?: return emptyList()
-        val cosmosTxResponse = CosmosTxResponse(
-            height = txResponse.height,
-            txhash = txResponse.txhash,
-            code = txResponse.code,
-            timestamp = txResponse.timestamp,
-            tx = txResponse.tx ?: response.tx
-        )
-        return listOfNotNull(fromCosmosTxResponse(cosmosTxResponse, response.tx, assetResolver))
+        return thornodeApiProvider.fetchTransactionByHashWithTransform(txHash) { response ->
+            val txResponse = response.txResponse
+                ?: throw InvalidProviderResponse("tx by hash: missing tx_response")
+            val cosmosTxResponse = CosmosTxResponse(
+                height = txResponse.height,
+                txhash = txResponse.txhash,
+                code = txResponse.code,
+                timestamp = txResponse.timestamp,
+                tx = txResponse.tx ?: response.tx
+            )
+            listOfNotNull(fromCosmosTxResponse(cosmosTxResponse, response.tx, assetResolver))
+        } ?: emptyList()
     }
 
     private suspend fun fetchDirection(
@@ -95,13 +100,48 @@ class CosmosHistoryProvider(
         limit: Int,
         page: Int
     ): DirectionPage {
-        val response = try {
-            thornodeApiProvider.searchCosmosTransactions(
+        return try {
+            thornodeApiProvider.searchCosmosTransactionsWithTransform(
                 query = query,
                 limit = limit,
                 page = page,
                 orderBy = ORDER_BY_DESC
-            )
+            ) { response ->
+                val txResponses = response.txResponses
+                    ?: throw InvalidProviderResponse("cosmos tx search: missing 'tx_responses' field")
+                val parallelTxs = response.txs
+
+                val parsed = mutableListOf<Transaction>()
+                var oldestTimestamp: Long? = null
+
+                txResponses.forEachIndexed { index, txResponse ->
+                    val rawTs = parseTimestamp(txResponse.timestamp)
+                    if (oldestTimestamp == null || rawTs < oldestTimestamp!!) {
+                        oldestTimestamp = rawTs
+                    }
+
+                    fromCosmosTxResponse(txResponse, parallelTxs?.getOrNull(index), assetResolver)
+                        ?.let { parsed.add(it) }
+                }
+
+                val count = txResponses.size
+                val total = listOfNotNull(
+                    response.total?.toLongOrNull(),
+                    response.pagination?.total?.toLongOrNull()
+                ).firstOrNull { it > 0L }
+                val hasMore = when {
+                    count == 0 -> false
+                    total != null -> page.toLong() * limit.toLong() < total
+                    else -> count >= limit
+                }
+
+                DirectionPage(
+                    transactions = parsed,
+                    rawCount = count,
+                    nextPage = if (hasMore) page + 1 else 0,
+                    oldestTimestamp = oldestTimestamp
+                )
+            }
         } catch (error: HttpException) {
             // CometBFT/Cosmos LCD rejects out-of-range pages (e.g. page > maxPage) with 400.
             // If we are past page 1, treat this stream as exhausted rather than failing sync.
@@ -110,41 +150,6 @@ class CosmosHistoryProvider(
             }
             throw error
         }
-
-        val txResponses = response.txResponses
-            ?: throw InvalidProviderResponse("cosmos tx search: missing 'tx_responses' field")
-        val parallelTxs = response.txs
-
-        val parsed = mutableListOf<Transaction>()
-        var oldestTimestamp: Long? = null
-
-        txResponses.forEachIndexed { index, txResponse ->
-            val rawTs = parseTimestamp(txResponse.timestamp)
-            if (oldestTimestamp == null || rawTs < oldestTimestamp!!) {
-                oldestTimestamp = rawTs
-            }
-
-            fromCosmosTxResponse(txResponse, parallelTxs?.getOrNull(index), assetResolver)
-                ?.let { parsed.add(it) }
-        }
-
-        val count = txResponses.size
-        val total = listOfNotNull(
-            response.total?.toLongOrNull(),
-            response.pagination?.total?.toLongOrNull()
-        ).firstOrNull { it > 0L }
-        val hasMore = when {
-            count == 0 -> false
-            total != null -> page.toLong() * limit.toLong() < total
-            else -> count >= limit
-        }
-
-        return DirectionPage(
-            transactions = parsed,
-            rawCount = count,
-            nextPage = if (hasMore) page + 1 else 0,
-            oldestTimestamp = oldestTimestamp
-        )
     }
 
     internal data class Cursor(val recvPage: Int, val sentPage: Int)
@@ -163,6 +168,17 @@ class CosmosHistoryProvider(
     companion object {
         private const val ORDER_BY_DESC = "ORDER_BY_DESC"
         private const val TYPE_SEND = "send"
+
+        internal fun requireSafeQueryAddress(address: String) {
+            require(address.isNotEmpty() && address.all { it in 'a'..'z' || it in '0'..'9' }) {
+                "Invalid query address: $address"
+            }
+            try {
+                Bech32.decode(address)
+            } catch (error: Throwable) {
+                throw IllegalArgumentException("Invalid bech32 query address: $address", error)
+            }
+        }
 
         internal fun parseCursor(token: String?): Cursor? {
             if (token == null) return Cursor(recvPage = 1, sentPage = 1)
@@ -200,7 +216,7 @@ class CosmosHistoryProvider(
                 ?: throw InvalidProviderResponse("cosmos tx: missing code")
             val status = if (code == 0) Transaction.STATUS_SUCCESS else Transaction.STATUS_FAILED
 
-            val body = (txResponse.tx ?: fallbackTx)?.body ?: return null
+            val body = txResponse.tx?.body ?: fallbackTx?.body ?: return null
             val messages = body.messages.orEmpty()
             if (messages.isEmpty()) return null
 
@@ -261,11 +277,15 @@ class CosmosHistoryProvider(
         private fun parseTimestamp(timestamp: String?): Long {
             val raw = timestamp?.trim()?.takeIf { it.isNotEmpty() }
                 ?: throw InvalidProviderResponse("cosmos tx: missing timestamp")
-            return try {
+            val epochSecond = try {
                 Instant.parse(raw).epochSecond
             } catch (_: DateTimeParseException) {
                 throw InvalidProviderResponse("cosmos tx: invalid timestamp: $raw")
             }
+            if (epochSecond <= 0L) {
+                throw InvalidProviderResponse("cosmos tx: non-positive timestamp: $raw")
+            }
+            return epochSecond
         }
     }
 }

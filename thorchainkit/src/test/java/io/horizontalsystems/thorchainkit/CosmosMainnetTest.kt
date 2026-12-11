@@ -9,22 +9,27 @@ import io.horizontalsystems.hdwalletkit.Mnemonic
 import io.horizontalsystems.hdwalletkit.Utils
 import io.horizontalsystems.thorchainkit.ThorchainKit.SyncState
 import io.horizontalsystems.thorchainkit.database.TransactionSyncerStorage
+import io.horizontalsystems.thorchainkit.models.AccountInfo
 import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.AddressValidationException
 import io.horizontalsystems.thorchainkit.models.Asset
 import io.horizontalsystems.thorchainkit.models.CosmosAssetResolver
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.network.AccountResponse
+import io.horizontalsystems.thorchainkit.network.BalancesResponse
 import io.horizontalsystems.thorchainkit.network.BroadcastRequest
 import io.horizontalsystems.thorchainkit.network.BroadcastResponse
 import io.horizontalsystems.thorchainkit.network.CoinResponse
 import io.horizontalsystems.thorchainkit.network.CosmosHistoryProvider
+import io.horizontalsystems.thorchainkit.network.CosmosTx
+import io.horizontalsystems.thorchainkit.network.CosmosTxResponse
 import io.horizontalsystems.thorchainkit.network.CosmosTxSearchResponse
 import io.horizontalsystems.thorchainkit.network.FeemarketGasPricesResponse
 import io.horizontalsystems.thorchainkit.network.InvalidProviderResponse
 import io.horizontalsystems.thorchainkit.network.LatestBlockResponse
 import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
+import io.horizontalsystems.thorchainkit.network.TxByHashResponse
 import io.horizontalsystems.thorchainkit.network.TxResponse
 import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
 import io.horizontalsystems.thorchainkit.transaction.Signer
@@ -434,9 +439,16 @@ class CosmosMainnetTest {
         // Floor clamp: 0.0001 * 1.5 * 200_000 = 30 -> clamped to 1_500
         assertEquals(ThornodeApiProvider.MIN_COSMOS_FEE_UATOM, ThornodeApiProvider.computeCosmosFee("0.0001"))
         assertEquals(ThornodeApiProvider.MIN_COSMOS_FEE_UATOM, ThornodeApiProvider.computeCosmosFee("1e-99999999"))
-        // Cap clamp against malicious huge gas price (must never drain wallet or OOM!)
-        assertEquals(ThornodeApiProvider.MAX_COSMOS_FEE_UATOM, ThornodeApiProvider.computeCosmosFee("999999"))
-        assertEquals(ThornodeApiProvider.MAX_COSMOS_FEE_UATOM, ThornodeApiProvider.computeCosmosFee("1e99999999"))
+        // Extreme negative exponent must return floor without BigDecimal scale-overflow ArithmeticException
+        assertEquals(ThornodeApiProvider.MIN_COSMOS_FEE_UATOM, ThornodeApiProvider.computeCosmosFee("1e-2147483647"))
+        // Exact boundary near 0.5 ATOM cap: 1.666666 * 300_000 = 499_999.8 -> 500_000 (allowed)
+        assertEquals(ThornodeApiProvider.MAX_COSMOS_FEE_UATOM, ThornodeApiProvider.computeCosmosFee("1.666666"))
+        // Anything above 0.5 ATOM cap is rejected as null (adversarial/malicious gas price -> failover/default)
+        assertNull(ThornodeApiProvider.computeCosmosFee("1.666667"))
+        assertNull(ThornodeApiProvider.computeCosmosFee("100"))
+        assertNull(ThornodeApiProvider.computeCosmosFee("999999"))
+        assertNull(ThornodeApiProvider.computeCosmosFee("1e9999999"))
+        assertNull(ThornodeApiProvider.computeCosmosFee("1e99999999"))
         // Invalid / non-positive inputs return null (so provider falls back to DEFAULT)
         assertNull(ThornodeApiProvider.computeCosmosFee("0"))
         assertNull(ThornodeApiProvider.computeCosmosFee("-0.01"))
@@ -484,6 +496,25 @@ class CosmosMainnetTest {
         assertEquals(
             BigInteger.valueOf(6_000),
             runBlocking { cosmosProvider(api404, apiValid).fetchNativeTxFee() }
+        )
+
+        // Malicious huge gas price ("1e9999999" / "100") must NEVER lock onto 0.5 ATOM:
+        // fails over to healthy secondary, or falls back to DEFAULT_COSMOS_FEE_UATOM (5_000)
+        val apiMaliciousHuge = object : FakeThornodeApi() {
+            override suspend fun feemarketGasPrices(): FeemarketGasPricesResponse =
+                FeemarketGasPricesResponse(listOf(CoinResponse("uatom", "1e9999999")))
+        }
+        val apiMaliciousHundred = object : FakeThornodeApi() {
+            override suspend fun feemarketGasPrices(): FeemarketGasPricesResponse =
+                FeemarketGasPricesResponse(listOf(CoinResponse("uatom", "100")))
+        }
+        assertEquals(
+            BigInteger.valueOf(6_000),
+            runBlocking { cosmosProvider(apiMaliciousHuge, apiValid).fetchNativeTxFee() }
+        )
+        assertEquals(
+            ThornodeApiProvider.DEFAULT_COSMOS_FEE_UATOM,
+            runBlocking { cosmosProvider(apiMaliciousHuge, apiMaliciousHundred).fetchNativeTxFee() }
         )
     }
 
@@ -921,6 +952,358 @@ class CosmosMainnetTest {
             ),
             calls
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // Security & correctness audit regression tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun sender_cosmosSend_usesPinnedFeeAmountWithoutRefetchingAndRejectsOutOfRangeFee() {
+        var capturedBytes: ByteArray? = null
+        var feemarketCalls = 0
+        val api = object : FakeThornodeApi() {
+            override suspend fun account(address: String): AccountResponse =
+                AccountResponse(
+                    JsonParser.parseString(
+                        """
+                        {
+                          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+                          "address": "$expectedAddress",
+                          "account_number": "4242",
+                          "sequence": "9"
+                        }
+                        """
+                    ).asJsonObject
+                )
+
+            override suspend fun feemarketGasPrices(): FeemarketGasPricesResponse {
+                feemarketCalls++
+                return FeemarketGasPricesResponse(listOf(CoinResponse("uatom", "0.5")))
+            }
+
+            override suspend fun broadcast(request: BroadcastRequest): BroadcastResponse {
+                capturedBytes = Base64.getDecoder().decode(request.txBytes)
+                return BroadcastResponse(TxResponse("0", TxBuilder.txHash(capturedBytes!!), null, 0, null))
+            }
+        }
+
+        val sender = TransactionSender(
+            address = fromAddress,
+            network = Network.CosmosMainnet,
+            thornodeApiProvider = cosmosProvider(api),
+            confirmationAttempts = 1,
+            confirmationDelayMs = 1
+        )
+
+        val approvedFee = BigInteger.valueOf(6_250)
+        runBlocking {
+            sender.send(toAddress, BigInteger.valueOf(1_000_000), "uatom", "pinned-fee", signer, feeAmount = approvedFee)
+        }
+
+        assertEquals(0, feemarketCalls)
+        val authInfo = TxOuterClass.AuthInfo.parseFrom(TxOuterClass.TxRaw.parseFrom(capturedBytes!!).authInfoBytes)
+        assertEquals("6250", authInfo.fee.getAmount(0).amount)
+
+        // Below minimum or above maximum fee is rejected before hitting the network
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking {
+                sender.send(toAddress, BigInteger.valueOf(1_000_000), "uatom", null, signer, feeAmount = BigInteger.valueOf(1_499))
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking {
+                sender.send(toAddress, BigInteger.valueOf(1_000_000), "uatom", null, signer, feeAmount = BigInteger.valueOf(500_001))
+            }
+        }
+    }
+
+    @Test
+    fun parseAccountInfo_rejectsNegativeAndNonCanonicalNumbersAndEnforcesCosmosAllowlist() {
+        // AccountInfo & TxBuilder direct invariants
+        assertThrows(IllegalArgumentException::class.java) { AccountInfo(-1L, 0L) }
+        assertThrows(IllegalArgumentException::class.java) { AccountInfo(0L, -1L) }
+        val msg = TxBuilder.cosmosBankMsgSend(fromAddress, toAddress, BigInteger.ONE, "uatom")
+        assertThrows(IllegalArgumentException::class.java) {
+            TxBuilder.buildSigned(listOf(msg), "", -1L, 0L, "cosmoshub-4", TxBuilder.COSMOS_GAS_LIMIT, BigInteger.valueOf(5_000), "uatom", signer)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TxBuilder.buildSigned(listOf(msg), "", 1L, -1L, "cosmoshub-4", TxBuilder.COSMOS_GAS_LIMIT, BigInteger.valueOf(5_000), "uatom", signer)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TxBuilder.buildSigned(listOf(msg), "", 1L, 0L, "cosmoshub-4", 0L, BigInteger.valueOf(5_000), "uatom", signer)
+        }
+
+        // Non-canonical account_number / sequence values must throw InvalidProviderResponse
+        listOf("-1", "+1", "01", " 1", "1 ", "", "00").forEach { bad ->
+            val badAccNum = JsonParser.parseString(
+                """{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"$expectedAddress","account_number":"$bad","sequence":"0"}"""
+            ).asJsonObject
+            assertThrows(InvalidProviderResponse::class.java) {
+                ThornodeApiProvider.parseAccountInfo(badAccNum, expectedAddress, rejectModuleAccount = true)
+            }
+
+            val badSeq = JsonParser.parseString(
+                """{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"$expectedAddress","account_number":"0","sequence":"$bad"}"""
+            ).asJsonObject
+            assertThrows(InvalidProviderResponse::class.java) {
+                ThornodeApiProvider.parseAccountInfo(badSeq, expectedAddress, rejectModuleAccount = true)
+            }
+        }
+
+        // BaseVestingAccount & PermanentLockedAccount are allowlisted
+        val baseVesting = JsonParser.parseString(
+            """
+            {
+              "@type": "/cosmos.vesting.v1beta1.BaseVestingAccount",
+              "base_account": {"address": "$expectedAddress", "account_number": "0", "sequence": "5"}
+            }
+            """
+        ).asJsonObject
+        val baseVestingInfo = ThornodeApiProvider.parseAccountInfo(baseVesting, expectedAddress, rejectModuleAccount = true)
+        assertEquals(0L, baseVestingInfo.accountNumber)
+        assertEquals(5L, baseVestingInfo.sequence)
+
+        val permanentLocked = JsonParser.parseString(
+            """
+            {
+              "@type": "/cosmos.vesting.v1beta1.PermanentLockedAccount",
+              "base_vesting_account": {
+                "base_account": {"address": "$expectedAddress", "account_number": "10", "sequence": "2"}
+              }
+            }
+            """
+        ).asJsonObject
+        val lockedInfo = ThornodeApiProvider.parseAccountInfo(permanentLocked, expectedAddress, rejectModuleAccount = true)
+        assertEquals(10L, lockedInfo.accountNumber)
+        assertEquals(2L, lockedInfo.sequence)
+
+        // InterchainAccount, empty/whitespace @type, or unknown types throw InvalidProviderResponse and fail over
+        listOf(
+            "/ibc.applications.interchain_accounts.v1.InterchainAccount",
+            "/cosmos.auth.v1beta1.ModuleAccount",
+            "",
+            "   ",
+            "/evil.FakeBaseAccount"
+        ).forEach { forbiddenType ->
+            val json = JsonParser.parseString(
+                """
+                {
+                  "@type": "$forbiddenType",
+                  "base_account": {"address": "$expectedAddress", "account_number": "1", "sequence": "0"},
+                  "address": "$expectedAddress",
+                  "account_number": "1",
+                  "sequence": "0"
+                }
+                """
+            ).asJsonObject
+            assertThrows(InvalidProviderResponse::class.java) {
+                ThornodeApiProvider.parseAccountInfo(json, expectedAddress, rejectModuleAccount = true)
+            }
+        }
+
+        // Failover when primary returns InterchainAccount and secondary returns BaseAccount
+        val icaApi = object : FakeThornodeApi() {
+            override suspend fun account(address: String): AccountResponse =
+                AccountResponse(
+                    JsonParser.parseString(
+                        """
+                        {
+                          "@type": "/ibc.applications.interchain_accounts.v1.InterchainAccount",
+                          "base_account": {"address": "$expectedAddress", "account_number": "1", "sequence": "0"}
+                        }
+                        """
+                    ).asJsonObject
+                )
+        }
+        val healthyApi = object : FakeThornodeApi() {
+            override suspend fun account(address: String): AccountResponse =
+                AccountResponse(
+                    JsonParser.parseString(
+                        """
+                        {
+                          "@type": "/cosmos.auth.v1beta1.BaseAccount",
+                          "address": "$expectedAddress",
+                          "account_number": "42",
+                          "sequence": "3"
+                        }
+                        """
+                    ).asJsonObject
+                )
+        }
+        val accountInfo = runBlocking { cosmosProvider(icaApi, healthyApi).fetchAccount(fromAddress) }!!
+        assertEquals(42L, accountInfo.accountNumber)
+        assertEquals(3L, accountInfo.sequence)
+    }
+
+    @Test
+    fun crossChainAddressPrefixIsolation_enforcedInTransactionSenderAndTxBuilder() {
+        val thorAddress = Address.fromString("thor1gm00vwsfcp48enm4uv9e5dhm37jtd0ye27wrx0", Network.Mainnet)
+
+        // TransactionSender.init rejects mismatched sender prefix
+        assertThrows(IllegalArgumentException::class.java) {
+            TransactionSender(thorAddress, Network.CosmosMainnet, cosmosProvider(FakeThornodeApi()))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TransactionSender(fromAddress, Network.Mainnet, ThornodeApiProvider(listOf(FakeThornodeApi())))
+        }
+
+        // TransactionSender.send rejects mismatched destination prefix
+        val cosmosSender = TransactionSender(fromAddress, Network.CosmosMainnet, cosmosProvider(FakeThornodeApi()))
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { cosmosSender.send(thorAddress, BigInteger.ONE, "uatom", null, signer) }
+        }
+
+        // TxBuilder rejects mismatched from/to prefixes
+        assertThrows(IllegalArgumentException::class.java) {
+            TxBuilder.cosmosBankMsgSend(fromAddress, thorAddress, BigInteger.ONE, "uatom")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TxBuilder.msgSend(thorAddress, fromAddress, BigInteger.ONE, "rune")
+        }
+    }
+
+    @Test
+    fun failover_handlesMalformedEmptyHistoryResponseHttp429EpochZeroAndFallbackTxBody() {
+        val gson = Gson()
+        val validTxJson = """
+            {
+              "height": "24567890",
+              "txhash": "beef1234",
+              "code": 0,
+              "timestamp": "2026-12-11T08:00:00Z",
+              "tx": {
+                "body": {
+                  "messages": [
+                    {
+                      "@type": "/cosmos.bank.v1beta1.MsgSend",
+                      "from_address": "$recipientAddress",
+                      "to_address": "$expectedAddress",
+                      "amount": [{"denom": "uatom", "amount": "9000"}]
+                    }
+                  ],
+                  "memo": "recovered"
+                }
+              }
+            }
+        """
+
+        // 1. Malformed empty `{}` LCD history response fails over to second healthy endpoint
+        val emptyResponseApi = object : FakeThornodeApi() {
+            override suspend fun searchTransactions(query: String, limit: Int, page: Int, orderBy: String): CosmosTxSearchResponse =
+                gson.fromJson("{}", CosmosTxSearchResponse::class.java)
+        }
+        val healthyHistoryApi = object : FakeThornodeApi() {
+            override suspend fun searchTransactions(query: String, limit: Int, page: Int, orderBy: String): CosmosTxSearchResponse {
+                if (query.startsWith("message.sender=")) {
+                    return CosmosTxSearchResponse(txResponses = emptyList(), total = "0")
+                }
+                return gson.fromJson("""{"tx_responses": [$validTxJson], "total": "1"}""", CosmosTxSearchResponse::class.java)
+            }
+        }
+        val recoveredPage = runBlocking {
+            CosmosHistoryProvider(cosmosProvider(emptyResponseApi, healthyHistoryApi))
+                .fetchTransactions(expectedAddress, limit = 50, nextPageToken = null)
+        }
+        assertEquals(1, recoveredPage.transactions.size)
+        assertEquals("BEEF1234", recoveredPage.transactions[0].hash)
+
+        // 2. HTTP 429 fails over to healthy secondary across both balances and history
+        val rateLimitedApi = object : FakeThornodeApi() {
+            override suspend fun balances(address: String, limit: Int): BalancesResponse = throw httpException(429)
+            override suspend fun searchTransactions(query: String, limit: Int, page: Int, orderBy: String): CosmosTxSearchResponse =
+                throw httpException(429)
+        }
+        val healthyBalanceApi = object : FakeThornodeApi() {
+            override suspend fun balances(address: String, limit: Int): BalancesResponse =
+                BalancesResponse(listOf(CoinResponse("uatom", "12345")))
+        }
+        val balances = runBlocking { cosmosProvider(rateLimitedApi, healthyBalanceApi).fetchBalances(fromAddress) }
+        assertEquals(BigInteger.valueOf(12345), balances.single().amount)
+
+        val pageAfter429 = runBlocking {
+            CosmosHistoryProvider(cosmosProvider(rateLimitedApi, healthyHistoryApi))
+                .fetchTransactions(expectedAddress, limit = 50, nextPageToken = null)
+        }
+        assertEquals(1, pageAfter429.transactions.size)
+
+        // 3. Epoch-zero / negative timestamp is rejected and fails over to healthy endpoint
+        val epochZeroTx = gson.fromJson(
+            """{"height":"100","txhash":"bad0001","code":0,"timestamp":"1970-01-01T00:00:00Z"}""",
+            CosmosTxResponse::class.java
+        )
+        assertThrows(InvalidProviderResponse::class.java) {
+            CosmosHistoryProvider.fromCosmosTxResponse(epochZeroTx)
+        }
+        val epochZeroApi = object : FakeThornodeApi() {
+            override suspend fun searchTransactions(query: String, limit: Int, page: Int, orderBy: String): CosmosTxSearchResponse =
+                CosmosTxSearchResponse(txResponses = listOf(epochZeroTx), total = "1")
+            override suspend fun transaction(hash: String): TxByHashResponse =
+                TxByHashResponse(TxResponse("100", hash, null, 0, null, "1970-01-01T00:00:00Z", null))
+        }
+        val healthyHashApi = object : FakeThornodeApi() {
+            override suspend fun transaction(hash: String): TxByHashResponse =
+                gson.fromJson("""{"tx_response": $validTxJson}""", TxByHashResponse::class.java)
+        }
+        val pageAfterEpochZero = runBlocking {
+            CosmosHistoryProvider(cosmosProvider(epochZeroApi, healthyHistoryApi))
+                .fetchTransactions(expectedAddress, limit = 50, nextPageToken = null)
+        }
+        assertEquals("BEEF1234", pageAfterEpochZero.transactions.single().hash)
+
+        val byHashRecovered = runBlocking {
+            CosmosHistoryProvider(cosmosProvider(epochZeroApi, healthyHashApi))
+                .fetchTransactionsByHash(expectedAddress, "BEEF1234")
+        }
+        assertEquals("BEEF1234", byHashRecovered.single().hash)
+
+        // 4. Empty `tx: {}` object on txResponse must not shadow `fallbackTx.body`
+        val fallbackTx = gson.fromJson(
+            """
+            {
+              "body": {
+                "messages": [
+                  {
+                    "@type": "/cosmos.bank.v1beta1.MsgSend",
+                    "from_address": "$recipientAddress",
+                    "to_address": "$expectedAddress",
+                    "amount": [{"denom": "uatom", "amount": "7777"}]
+                  }
+                ],
+                "memo": "from-fallback"
+              }
+            }
+            """,
+            CosmosTx::class.java
+        )
+        val emptyTxObjResponse = CosmosTxResponse(
+            height = "24567901",
+            txhash = "cafe0001",
+            code = 0,
+            timestamp = "2026-12-11T08:05:00Z",
+            tx = CosmosTx(body = null)
+        )
+        val parsedFallback = CosmosHistoryProvider.fromCosmosTxResponse(emptyTxObjResponse, fallbackTx)!!
+        assertEquals("CAFE0001", parsedFallback.hash)
+        assertEquals("from-fallback", parsedFallback.memo)
+        assertEquals(BigInteger.valueOf(7777), parsedFallback.outgoing.single().amount)
+
+        // 5. Quote injection & invalid addresses rejected before interpolating query
+        val historyProvider = CosmosHistoryProvider(cosmosProvider(FakeThornodeApi()))
+        listOf(
+            "$expectedAddress' OR tx.height>0",
+            "cosmos1'bad",
+            "cosmos1\nbad",
+            "not-a-bech32-address",
+            ""
+        ).forEach { injected ->
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { historyProvider.fetchTransactions(injected, limit = 50, nextPageToken = null) }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { cosmosProvider(FakeThornodeApi()).fetchCosmosTransactions(injected) }
+            }
+        }
     }
 
     private class InMemorySyncerStorage : TransactionSyncerStorage {

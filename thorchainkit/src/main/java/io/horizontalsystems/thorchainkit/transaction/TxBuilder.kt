@@ -40,6 +40,10 @@ object TxBuilder {
     }
 
     fun msgSend(from: Address, to: Address, amount: BigInteger, denom: String): Any {
+        require(from.prefix == to.prefix) {
+            "Address prefix mismatch: from=${from.prefix}, to=${to.prefix}"
+        }
+
         val message = MsgSend.newBuilder()
             .setFromAddress(ByteString.copyFrom(from.payload))
             .setToAddress(ByteString.copyFrom(to.payload))
@@ -59,6 +63,9 @@ object TxBuilder {
     // Standard Cosmos SDK /cosmos.bank.v1beta1.MsgSend encodes Bech32 address strings
     // (unlike THORChain/Maya's /types.MsgSend which encodes raw 20-byte payloads).
     fun cosmosBankMsgSend(from: Address, to: Address, amount: BigInteger, denom: String): Any {
+        require(from.prefix == to.prefix) {
+            "Address prefix mismatch: from=${from.prefix}, to=${to.prefix}"
+        }
         require(amount > BigInteger.ZERO) { "Amount must be positive: $amount" }
         require(denom.isNotEmpty()) { "Denom must not be empty" }
 
@@ -117,6 +124,10 @@ object TxBuilder {
         feeDenom: String,
         signer: Signer
     ): ByteArray {
+        require(accountNumber >= 0L) { "Account number must be non-negative: $accountNumber" }
+        require(sequence >= 0L) { "Sequence must be non-negative: $sequence" }
+        require(gasLimit > 0L) { "Gas limit must be positive: $gasLimit" }
+
         val bodyBytes = TxOuterClass.TxBody.newBuilder()
             .addAllMessages(messages)
             .setMemo(memo)

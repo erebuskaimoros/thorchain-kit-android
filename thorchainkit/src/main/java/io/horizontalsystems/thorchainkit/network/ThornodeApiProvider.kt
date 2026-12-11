@@ -196,13 +196,19 @@ class ThornodeApiProvider internal constructor(
         }
 
     suspend fun fetchTransactionByHashResponse(hash: String): TxByHashResponse? =
+        fetchTransactionByHashWithTransform(hash) { it }
+
+    internal suspend fun <T> fetchTransactionByHashWithTransform(
+        hash: String,
+        transform: (TxByHashResponse) -> T
+    ): T? =
         withFailover { api ->
             try {
-                api.transaction(hash).also { response ->
-                    if (response.txResponse == null) {
-                        throw InvalidProviderResponse("tx by hash: missing tx_response")
-                    }
+                val response = api.transaction(hash)
+                if (response.txResponse == null) {
+                    throw InvalidProviderResponse("tx by hash: missing tx_response")
                 }
+                transform(response)
             } catch (error: HttpException) {
                 if (error.code() == 404) null else throw error
             }
@@ -214,8 +220,26 @@ class ThornodeApiProvider internal constructor(
         page: Int = 1,
         orderBy: String = "ORDER_BY_DESC"
     ): CosmosTxSearchResponse =
+        searchCosmosTransactionsWithTransform(
+            query = query,
+            limit = limit,
+            page = page,
+            orderBy = orderBy
+        ) { it }
+
+    internal suspend fun <T> searchCosmosTransactionsWithTransform(
+        query: String,
+        limit: Int = 50,
+        page: Int = 1,
+        orderBy: String = "ORDER_BY_DESC",
+        transform: (CosmosTxSearchResponse) -> T
+    ): T =
         withFailover { api ->
-            api.searchTransactions(query = query, limit = limit, page = page, orderBy = orderBy)
+            val response = api.searchTransactions(query = query, limit = limit, page = page, orderBy = orderBy)
+            if (response.txResponses == null) {
+                throw InvalidProviderResponse("cosmos tx search: missing 'tx_responses' field")
+            }
+            transform(response)
         }
 
     suspend fun fetchCosmosTransactions(
@@ -223,6 +247,7 @@ class ThornodeApiProvider internal constructor(
         limit: Int = 50,
         page: Int = 1
     ): Pair<CosmosTxSearchResponse, CosmosTxSearchResponse> {
+        CosmosHistoryProvider.requireSafeQueryAddress(address)
         val incoming = searchCosmosTransactions(
             query = "transfer.recipient='$address'",
             limit = limit,
@@ -245,8 +270,8 @@ class ThornodeApiProvider internal constructor(
             try {
                 return block(api)
             } catch (error: HttpException) {
-                // client errors are definitive answers, not provider outages
-                if (error.code() < 500) throw error
+                // client errors are definitive answers, not provider outages (except 429 rate limits)
+                if (error.code() < 500 && error.code() != 429) throw error
                 lastError = error
             } catch (error: CancellationException) {
                 throw error
@@ -298,8 +323,14 @@ class ThornodeApiProvider internal constructor(
         val DEFAULT_COSMOS_FEE_UATOM: BigInteger = BigInteger.valueOf(5_000L)
         val MAX_COSMOS_FEE_UATOM: BigInteger = BigInteger.valueOf(500_000L)
 
-        private val MIN_COSMOS_FEE_DECIMAL = BigDecimal(MIN_COSMOS_FEE_UATOM)
         private val MAX_COSMOS_FEE_DECIMAL = BigDecimal(MAX_COSMOS_FEE_UATOM)
+        // Exact lower gas-price threshold: 1_500 / (1.5 * 200_000) = 0.005 uatom/gas.
+        // Comparing before multiply avoids BigDecimal scale overflow on extreme negative exponents
+        // (e.g. "1e-2147483647").
+        private val MIN_COSMOS_GAS_PRICE = BigDecimal("0.005")
+        // Coarse upper guard strictly above 500_000 / (1.5 * 200_000) = 5/3; values >= 2 are
+        // rejected before multiply so extreme positive exponents never overflow or allocate.
+        private val MAX_COSMOS_GAS_PRICE_UPPER_BOUND = BigDecimal("2")
 
         fun parseCosmosFeemarketFee(prices: List<CoinResponse>?): BigInteger? {
             val uatom = prices?.firstOrNull { it.denom == COSMOS_FEE_DENOM } ?: return null
@@ -312,21 +343,32 @@ class ThornodeApiProvider internal constructor(
                 BigDecimal(raw)
             } catch (_: NumberFormatException) {
                 return null
+            } catch (_: ArithmeticException) {
+                return null
             }
 
             if (price.signum() <= 0) return null
 
-            val estimated = price
-                .multiply(COSMOS_FEE_MULTIPLIER)
-                .multiply(BigDecimal.valueOf(COSMOS_GAS_LIMIT))
-
-            // Clamp against bounds before scaling/converting to BigInteger so extreme
-            // scientific-notation values cannot cause excessive allocation or hang.
-            if (estimated.compareTo(MAX_COSMOS_FEE_DECIMAL) >= 0) {
-                return MAX_COSMOS_FEE_UATOM
-            }
-            if (estimated.compareTo(MIN_COSMOS_FEE_DECIMAL) <= 0) {
+            if (price.compareTo(MIN_COSMOS_GAS_PRICE) <= 0) {
                 return MIN_COSMOS_FEE_UATOM
+            }
+            if (price.compareTo(MAX_COSMOS_GAS_PRICE_UPPER_BOUND) >= 0) {
+                return null
+            }
+
+            val estimated = try {
+                price
+                    .multiply(COSMOS_FEE_MULTIPLIER)
+                    .multiply(BigDecimal.valueOf(COSMOS_GAS_LIMIT))
+            } catch (_: ArithmeticException) {
+                return null
+            }
+
+            // Treat fees above MAX_COSMOS_FEE_UATOM as an invalid/adversarial provider response so
+            // fetchCosmosTxFee fails over to the next healthy node (or falls back to DEFAULT),
+            // never silently locking onto 0.5 ATOM.
+            if (estimated.compareTo(MAX_COSMOS_FEE_DECIMAL) > 0) {
+                return null
             }
 
             return estimated
@@ -348,32 +390,63 @@ class ThornodeApiProvider internal constructor(
             return amount
         }
 
+        private fun parseCanonicalUnsignedLong(fields: JsonObject, fieldName: String): Long {
+            val raw = fields.get(fieldName)?.takeIf { it.isJsonPrimitive }?.asString
+                ?: throw InvalidProviderResponse("account: missing $fieldName")
+            val isCanonical = raw.isNotEmpty() && (raw == "0" || (raw[0] != '0' && raw.all { it in '0'..'9' }))
+            if (!isCanonical) {
+                throw InvalidProviderResponse("account: invalid $fieldName: $raw")
+            }
+            return raw.toLongOrNull()?.takeIf { it >= 0L }
+                ?: throw InvalidProviderResponse("account: invalid $fieldName: $raw")
+        }
+
         fun parseAccountInfo(
             account: JsonObject,
             expectedAddress: String? = null,
             rejectModuleAccount: Boolean = false
         ): AccountInfo {
-            val type = account.get("@type")?.takeIf { it.isJsonPrimitive }?.asString ?: ""
-            if (rejectModuleAccount && type.endsWith("ModuleAccount")) {
-                throw InvalidProviderResponse("account: module account is not supported: $type")
-            }
+            val type = account.get("@type")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString ?: ""
 
-            val baseVesting = account.get("base_vesting_account")
-                ?.takeIf { it.isJsonObject }
-                ?.asJsonObject
-            val fields = when {
-                baseVesting != null -> {
-                    baseVesting.get("base_account")
-                        ?.takeIf { it.isJsonObject }
-                        ?.asJsonObject
-                        ?: throw InvalidProviderResponse("account: missing base_vesting_account.base_account")
+            val fields = if (rejectModuleAccount) {
+                when (type) {
+                    "/cosmos.auth.v1beta1.BaseAccount" -> account
+                    "/cosmos.vesting.v1beta1.BaseVestingAccount" ->
+                        account.get("base_account")
+                            ?.takeIf { it.isJsonObject }
+                            ?.asJsonObject
+                            ?: throw InvalidProviderResponse("account: missing base_account")
+                    "/cosmos.vesting.v1beta1.ContinuousVestingAccount",
+                    "/cosmos.vesting.v1beta1.DelayedVestingAccount",
+                    "/cosmos.vesting.v1beta1.PeriodicVestingAccount",
+                    "/cosmos.vesting.v1beta1.PermanentLockedAccount" ->
+                        account.get("base_vesting_account")
+                            ?.takeIf { it.isJsonObject }
+                            ?.asJsonObject
+                            ?.get("base_account")
+                            ?.takeIf { it.isJsonObject }
+                            ?.asJsonObject
+                            ?: throw InvalidProviderResponse("account: missing base_vesting_account.base_account")
+                    else -> throw InvalidProviderResponse("account: unsupported account type: $type")
                 }
-                account.get("base_account")?.isJsonObject == true -> {
-                    account.getAsJsonObject("base_account")
-                }
-                else -> {
-                    require(type.endsWith("BaseAccount")) { "Unsupported account type: $type" }
-                    account
+            } else {
+                val baseVesting = account.get("base_vesting_account")
+                    ?.takeIf { it.isJsonObject }
+                    ?.asJsonObject
+                when {
+                    baseVesting != null -> {
+                        baseVesting.get("base_account")
+                            ?.takeIf { it.isJsonObject }
+                            ?.asJsonObject
+                            ?: throw InvalidProviderResponse("account: missing base_vesting_account.base_account")
+                    }
+                    account.get("base_account")?.isJsonObject == true -> {
+                        account.getAsJsonObject("base_account")
+                    }
+                    else -> {
+                        require(type.endsWith("BaseAccount")) { "Unsupported account type: $type" }
+                        account
+                    }
                 }
             }
 
@@ -386,10 +459,8 @@ class ThornodeApiProvider internal constructor(
             }
 
             return AccountInfo(
-                accountNumber = fields.get("account_number")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
-                    ?: throw InvalidProviderResponse("account: missing account_number"),
-                sequence = fields.get("sequence")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
-                    ?: throw InvalidProviderResponse("account: missing sequence")
+                accountNumber = parseCanonicalUnsignedLong(fields, "account_number"),
+                sequence = parseCanonicalUnsignedLong(fields, "sequence")
             )
         }
     }

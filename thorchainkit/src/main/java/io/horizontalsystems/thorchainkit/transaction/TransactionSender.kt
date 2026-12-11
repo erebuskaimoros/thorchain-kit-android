@@ -20,6 +20,12 @@ class TransactionSender internal constructor(
     private val confirmationDelayMs: Long
 ) {
 
+    init {
+        require(address.prefix == network.addressPrefix) {
+            "Sender address prefix mismatch: ${address.prefix}, expected: ${network.addressPrefix}"
+        }
+    }
+
     constructor(
         address: Address,
         network: Network,
@@ -29,15 +35,36 @@ class TransactionSender internal constructor(
     // serializes sends: concurrent sends would fetch the same sequence and race each other
     private val sendMutex = Mutex()
 
-    suspend fun send(to: Address, amount: BigInteger, denom: String, memo: String?, signer: Signer): String {
+    suspend fun send(
+        to: Address,
+        amount: BigInteger,
+        denom: String,
+        memo: String?,
+        signer: Signer,
+        feeAmount: BigInteger? = null
+    ): String {
+        require(to.prefix == network.addressPrefix) {
+            "Destination address prefix mismatch: ${to.prefix}, expected: ${network.addressPrefix}"
+        }
+
         if (network.isStandardCosmos) {
+            if (feeAmount != null) {
+                require(
+                    feeAmount >= ThornodeApiProvider.MIN_COSMOS_FEE_UATOM &&
+                        feeAmount <= ThornodeApiProvider.MAX_COSMOS_FEE_UATOM
+                ) {
+                    "Cosmos fee amount out of allowed range [${ThornodeApiProvider.MIN_COSMOS_FEE_UATOM}, ${ThornodeApiProvider.MAX_COSMOS_FEE_UATOM}]: $feeAmount"
+                }
+            }
+
             val message = TxBuilder.cosmosBankMsgSend(address, to, amount, denom)
             return signAndBroadcast(
                 messages = listOf(message),
                 memo = memo ?: "",
                 gasLimit = TxBuilder.COSMOS_GAS_LIMIT,
                 signer = signer,
-                includeFee = true
+                includeFee = true,
+                explicitFeeAmount = feeAmount
             )
         }
 
@@ -59,7 +86,8 @@ class TransactionSender internal constructor(
         memo: String,
         gasLimit: Long,
         signer: Signer,
-        includeFee: Boolean = false
+        includeFee: Boolean = false,
+        explicitFeeAmount: BigInteger? = null
     ): String = sendMutex.withLock {
         val signerAddress = Address(address.prefix, io.horizontalsystems.hdwalletkit.Utils.sha256Hash160(signer.publicKey))
         if (signerAddress != address) {
@@ -69,7 +97,11 @@ class TransactionSender internal constructor(
         val account = thornodeApiProvider.fetchAccount(address)
             ?: throw SendError.AccountNotFound()
 
-        val feeAmount = if (includeFee) thornodeApiProvider.fetchNativeTxFee() else null
+        val feeAmount = if (includeFee) {
+            explicitFeeAmount ?: thornodeApiProvider.fetchNativeTxFee()
+        } else {
+            null
+        }
 
         val txRaw = TxBuilder.buildSigned(
             messages = messages,

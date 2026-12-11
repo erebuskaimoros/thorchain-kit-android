@@ -144,11 +144,12 @@ class ThorchainKit private constructor(
         amount: BigInteger,
         denom: String = network.assetResolver.nativeDenom,
         memo: String? = null,
-        signer: Signer
+        signer: Signer,
+        feeAmount: BigInteger? = null
     ): String {
         require(to.prefix == network.addressPrefix) { "Address prefix mismatch: ${to.prefix}" }
 
-        val txHash = transactionSender.send(to, amount, denom, memo, signer)
+        val txHash = transactionSender.send(to, amount, denom, memo, signer, feeAmount)
         refresh()
         return txHash
     }
