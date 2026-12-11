@@ -9,7 +9,9 @@ import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
+import java.math.BigDecimal
 import java.math.BigInteger
+import java.math.RoundingMode
 import java.net.URL
 import java.util.Base64
 
@@ -18,8 +20,10 @@ import java.util.Base64
 // same JVM signature
 class ThornodeApiProvider internal constructor(
     private val apis: List<ThornodeApi>,
-    // API path segment for the protocol module, e.g. "thorchain" / "mayachain"
-    private val protocolPath: String = "thorchain"
+    // API path segment for the protocol module, e.g. "thorchain" / "mayachain" / "cosmos"
+    private val protocolPath: String = "thorchain",
+    private val isStandardCosmos: Boolean = false,
+    private val expectedChainId: String? = null
 ) {
 
     suspend fun fetchBalances(address: Address): List<DenomBalance> =
@@ -41,37 +45,83 @@ class ThornodeApiProvider internal constructor(
                 val account = api.account(address.toString()).account
                     ?: throw InvalidProviderResponse("account: missing 'account' field")
 
-                parseAccountInfo(account, address.toString())
+                parseAccountInfo(
+                    account = account,
+                    expectedAddress = address.toString(),
+                    rejectModuleAccount = isStandardCosmos
+                )
             } catch (error: HttpException) {
                 if (error.code() == 404) null else throw error
             }
         }
 
     suspend fun fetchNativeTxFee(): BigInteger =
-        withFailover { api ->
-            // NativeTransactionFee is in the chain's base units (e.g. 2000000 = 0.02 RUNE at
-            // 8 decimals; 2000000000 = 0.2 CACAO at 10 decimals) — same key on both chains
-            val fee = api.constants(protocolPath).int64Values?.nativeTransactionFee
-                ?: throw InvalidProviderResponse("constants: missing NativeTransactionFee")
-            if (fee < 0) throw InvalidProviderResponse("constants: negative fee: $fee")
-            BigInteger.valueOf(fee)
+        if (isStandardCosmos) {
+            fetchCosmosTxFee()
+        } else {
+            withFailover { api ->
+                // NativeTransactionFee is in the chain's base units (e.g. 2000000 = 0.02 RUNE at
+                // 8 decimals; 2000000000 = 0.2 CACAO at 10 decimals) — same key on both chains
+                val fee = api.constants(protocolPath).int64Values?.nativeTransactionFee
+                    ?: throw InvalidProviderResponse("constants: missing NativeTransactionFee")
+                if (fee < 0) throw InvalidProviderResponse("constants: negative fee: $fee")
+                BigInteger.valueOf(fee)
+            }
         }
 
-    suspend fun fetchLastBlockHeight(): Long =
-        withFailover { api ->
-            val entry = api.lastBlock(protocolPath).firstOrNull()
-                ?: throw InvalidProviderResponse("lastblock: empty response")
-
-            // the height is keyed by the protocol module name, which equals protocolPath
-            // ("thorchain" / "mayachain") — a fixed `thorchain` field would read null on Maya
-            val height = entry.get(protocolPath)
-            if (height == null || height.isJsonNull) {
-                throw InvalidProviderResponse("lastblock: missing '$protocolPath' height")
-            }
+    private suspend fun fetchCosmosTxFee(): BigInteger {
+        apis.forEach { api ->
             try {
-                height.asLong
-            } catch (error: NumberFormatException) {
-                throw InvalidProviderResponse("lastblock: invalid height: $height")
+                val response = api.feemarketGasPrices()
+                val fee = parseCosmosFeemarketFee(response.prices)
+                if (fee != null) return fee
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Throwable) {
+                // Node may not serve x/feemarket (404/400/501), omit uatom, or fail —
+                // try remaining providers before falling back to DEFAULT_COSMOS_FEE_UATOM.
+            }
+        }
+
+        return DEFAULT_COSMOS_FEE_UATOM
+    }
+
+    suspend fun fetchLastBlockHeight(): Long =
+        if (isStandardCosmos) {
+            withFailover { api ->
+                val response = api.latestBlock()
+                val header = response.block?.header ?: response.sdkBlock?.header
+                    ?: throw InvalidProviderResponse("latest block: missing header")
+                val chainId = header.chainId?.takeIf { it.isNotEmpty() }
+                    ?: throw InvalidProviderResponse("latest block: missing chain_id")
+                if (expectedChainId != null && chainId != expectedChainId) {
+                    throw InvalidProviderResponse("latest block: chain_id mismatch: $chainId, expected: $expectedChainId")
+                }
+                val heightString = header.height
+                    ?: throw InvalidProviderResponse("latest block: missing height")
+                val height = heightString.toLongOrNull()
+                    ?: throw InvalidProviderResponse("latest block: invalid height: $heightString")
+                if (height <= 0L) {
+                    throw InvalidProviderResponse("latest block: non-positive height: $height")
+                }
+                height
+            }
+        } else {
+            withFailover { api ->
+                val entry = api.lastBlock(protocolPath).firstOrNull()
+                    ?: throw InvalidProviderResponse("lastblock: empty response")
+
+                // the height is keyed by the protocol module name, which equals protocolPath
+                // ("thorchain" / "mayachain") — a fixed `thorchain` field would read null on Maya
+                val height = entry.get(protocolPath)
+                if (height == null || height.isJsonNull) {
+                    throw InvalidProviderResponse("lastblock: missing '$protocolPath' height")
+                }
+                try {
+                    height.asLong
+                } catch (error: NumberFormatException) {
+                    throw InvalidProviderResponse("lastblock: invalid height: $height")
+                }
             }
         }
 
@@ -145,6 +195,49 @@ class ThornodeApiProvider internal constructor(
             }
         }
 
+    suspend fun fetchTransactionByHashResponse(hash: String): TxByHashResponse? =
+        withFailover { api ->
+            try {
+                api.transaction(hash).also { response ->
+                    if (response.txResponse == null) {
+                        throw InvalidProviderResponse("tx by hash: missing tx_response")
+                    }
+                }
+            } catch (error: HttpException) {
+                if (error.code() == 404) null else throw error
+            }
+        }
+
+    suspend fun searchCosmosTransactions(
+        query: String,
+        limit: Int = 50,
+        page: Int = 1,
+        orderBy: String = "ORDER_BY_DESC"
+    ): CosmosTxSearchResponse =
+        withFailover { api ->
+            api.searchTransactions(query = query, limit = limit, page = page, orderBy = orderBy)
+        }
+
+    suspend fun fetchCosmosTransactions(
+        address: String,
+        limit: Int = 50,
+        page: Int = 1
+    ): Pair<CosmosTxSearchResponse, CosmosTxSearchResponse> {
+        val incoming = searchCosmosTransactions(
+            query = "transfer.recipient='$address'",
+            limit = limit,
+            page = page,
+            orderBy = "ORDER_BY_DESC"
+        )
+        val outgoing = searchCosmosTransactions(
+            query = "message.sender='$address'",
+            limit = limit,
+            page = page,
+            orderBy = "ORDER_BY_DESC"
+        )
+        return Pair(incoming, outgoing)
+    }
+
     private suspend fun <T> withFailover(block: suspend (ThornodeApi) -> T): T {
         var lastError: Throwable? = null
 
@@ -167,8 +260,13 @@ class ThornodeApiProvider internal constructor(
 
     companion object {
 
-        fun create(baseUrls: List<URL>, protocolPath: String = "thorchain") = ThornodeApiProvider(
-            baseUrls.map {
+        fun create(
+            baseUrls: List<URL>,
+            protocolPath: String = "thorchain",
+            isStandardCosmos: Boolean = false,
+            expectedChainId: String? = null
+        ) = ThornodeApiProvider(
+            apis = baseUrls.map {
                 Retrofit.Builder()
                     .baseUrl(it.toString())
                     .client(ApiClient.build())
@@ -176,12 +274,66 @@ class ThornodeApiProvider internal constructor(
                     .build()
                     .create(ThornodeApi::class.java)
             },
-            protocolPath
+            protocolPath = protocolPath,
+            isStandardCosmos = isStandardCosmos,
+            expectedChainId = expectedChainId
+        )
+
+        fun create(baseUrls: List<URL>, network: Network) = create(
+            baseUrls = baseUrls,
+            protocolPath = network.protocolPath,
+            isStandardCosmos = network.isStandardCosmos,
+            expectedChainId = network.chainId
         )
 
         // cosmos-sdk root codespace, error 19: ErrTxInMempoolCache
         const val SDK_CODESPACE = "sdk"
         const val CODE_TX_IN_MEMPOOL_CACHE = 19
+
+        // Cosmos Hub fee bounds and gas parameters (uatom, 6 decimals)
+        const val COSMOS_GAS_LIMIT = TxBuilder.COSMOS_GAS_LIMIT
+        const val COSMOS_FEE_DENOM = "uatom"
+        val COSMOS_FEE_MULTIPLIER = BigDecimal("1.5")
+        val MIN_COSMOS_FEE_UATOM: BigInteger = BigInteger.valueOf(1_500L)
+        val DEFAULT_COSMOS_FEE_UATOM: BigInteger = BigInteger.valueOf(5_000L)
+        val MAX_COSMOS_FEE_UATOM: BigInteger = BigInteger.valueOf(500_000L)
+
+        private val MIN_COSMOS_FEE_DECIMAL = BigDecimal(MIN_COSMOS_FEE_UATOM)
+        private val MAX_COSMOS_FEE_DECIMAL = BigDecimal(MAX_COSMOS_FEE_UATOM)
+
+        fun parseCosmosFeemarketFee(prices: List<CoinResponse>?): BigInteger? {
+            val uatom = prices?.firstOrNull { it.denom == COSMOS_FEE_DENOM } ?: return null
+            return computeCosmosFee(uatom.amount)
+        }
+
+        fun computeCosmosFee(gasPriceString: String?): BigInteger? {
+            val raw = gasPriceString?.trim()?.takeIf { it.isNotEmpty() && it.length <= 128 } ?: return null
+            val price = try {
+                BigDecimal(raw)
+            } catch (_: NumberFormatException) {
+                return null
+            }
+
+            if (price.signum() <= 0) return null
+
+            val estimated = price
+                .multiply(COSMOS_FEE_MULTIPLIER)
+                .multiply(BigDecimal.valueOf(COSMOS_GAS_LIMIT))
+
+            // Clamp against bounds before scaling/converting to BigInteger so extreme
+            // scientific-notation values cannot cause excessive allocation or hang.
+            if (estimated.compareTo(MAX_COSMOS_FEE_DECIMAL) >= 0) {
+                return MAX_COSMOS_FEE_UATOM
+            }
+            if (estimated.compareTo(MIN_COSMOS_FEE_DECIMAL) <= 0) {
+                return MIN_COSMOS_FEE_UATOM
+            }
+
+            return estimated
+                .setScale(0, RoundingMode.CEILING)
+                .toBigInteger()
+                .coerceIn(MIN_COSMOS_FEE_UATOM, MAX_COSMOS_FEE_UATOM)
+        }
 
         private fun parseAmount(value: String?, context: String): BigInteger {
             val string = value ?: throw InvalidProviderResponse("$context: missing amount")
@@ -196,27 +348,47 @@ class ThornodeApiProvider internal constructor(
             return amount
         }
 
-        fun parseAccountInfo(account: JsonObject, expectedAddress: String? = null): AccountInfo {
-            val type = account.get("@type")?.asString ?: ""
-            val fields = if (account.has("base_account")) {
-                account.getAsJsonObject("base_account")
-            } else {
-                require(type.endsWith("BaseAccount")) { "Unsupported account type: $type" }
-                account
+        fun parseAccountInfo(
+            account: JsonObject,
+            expectedAddress: String? = null,
+            rejectModuleAccount: Boolean = false
+        ): AccountInfo {
+            val type = account.get("@type")?.takeIf { it.isJsonPrimitive }?.asString ?: ""
+            if (rejectModuleAccount && type.endsWith("ModuleAccount")) {
+                throw InvalidProviderResponse("account: module account is not supported: $type")
+            }
+
+            val baseVesting = account.get("base_vesting_account")
+                ?.takeIf { it.isJsonObject }
+                ?.asJsonObject
+            val fields = when {
+                baseVesting != null -> {
+                    baseVesting.get("base_account")
+                        ?.takeIf { it.isJsonObject }
+                        ?.asJsonObject
+                        ?: throw InvalidProviderResponse("account: missing base_vesting_account.base_account")
+                }
+                account.get("base_account")?.isJsonObject == true -> {
+                    account.getAsJsonObject("base_account")
+                }
+                else -> {
+                    require(type.endsWith("BaseAccount")) { "Unsupported account type: $type" }
+                    account
+                }
             }
 
             // the response must be about the account we asked for
             if (expectedAddress != null) {
-                val address = fields.get("address")?.asString
+                val address = fields.get("address")?.takeIf { it.isJsonPrimitive }?.asString
                 if (address != expectedAddress) {
                     throw InvalidProviderResponse("account: address mismatch: $address, expected: $expectedAddress")
                 }
             }
 
             return AccountInfo(
-                accountNumber = fields.get("account_number")?.asString?.toLongOrNull()
+                accountNumber = fields.get("account_number")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
                     ?: throw InvalidProviderResponse("account: missing account_number"),
-                sequence = fields.get("sequence")?.asString?.toLongOrNull()
+                sequence = fields.get("sequence")?.takeIf { it.isJsonPrimitive }?.asString?.toLongOrNull()
                     ?: throw InvalidProviderResponse("account: missing sequence")
             )
         }

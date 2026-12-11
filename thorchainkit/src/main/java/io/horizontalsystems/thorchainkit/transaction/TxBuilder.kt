@@ -3,6 +3,7 @@ package io.horizontalsystems.thorchainkit.transaction
 import com.google.protobuf.Any
 import com.google.protobuf.ByteString
 import common.Common
+import cosmos.bank.v1beta1.Tx as BankTx
 import cosmos.base.v1beta1.CoinOuterClass
 import cosmos.crypto.secp256k1.Keys
 import cosmos.tx.signing.v1beta1.Signing.SignMode
@@ -21,11 +22,14 @@ object TxBuilder {
     // not the standard cosmos.bank.v1beta1 ones
     const val TYPE_URL_MSG_SEND = "/types.MsgSend"
     const val TYPE_URL_MSG_DEPOSIT = "/types.MsgDeposit"
+    const val TYPE_URL_COSMOS_BANK_MSG_SEND = "/cosmos.bank.v1beta1.MsgSend"
     const val TYPE_URL_PUB_KEY = "/cosmos.crypto.secp256k1.PubKey"
 
     // gas limits as used by xchainjs; THORChain has no gas market, the limit just needs to be sufficient
     const val DEFAULT_GAS_LIMIT = 6_000_000L
     const val DEPOSIT_GAS_LIMIT = 600_000_000L
+    // standard Cosmos SDK bank MsgSend gas limit (Cosmos Hub)
+    const val COSMOS_GAS_LIMIT = 200_000L
 
     // THORChain/Cosmos tx hash: uppercase hex SHA-256 of the raw signed tx bytes.
     // Computed locally so the broadcast outcome can be resolved (via tx lookup)
@@ -48,6 +52,28 @@ object TxBuilder {
 
         return Any.newBuilder()
             .setTypeUrl(TYPE_URL_MSG_SEND)
+            .setValue(message.toByteString())
+            .build()
+    }
+
+    // Standard Cosmos SDK /cosmos.bank.v1beta1.MsgSend encodes Bech32 address strings
+    // (unlike THORChain/Maya's /types.MsgSend which encodes raw 20-byte payloads).
+    fun cosmosBankMsgSend(from: Address, to: Address, amount: BigInteger, denom: String): Any {
+        require(amount > BigInteger.ZERO) { "Amount must be positive: $amount" }
+        require(denom.isNotEmpty()) { "Denom must not be empty" }
+
+        val message = BankTx.MsgSend.newBuilder()
+            .setFromAddress(from.toString())
+            .setToAddress(to.toString())
+            .addAmount(
+                CoinOuterClass.Coin.newBuilder()
+                    .setDenom(denom)
+                    .setAmount(amount.toString())
+            )
+            .build()
+
+        return Any.newBuilder()
+            .setTypeUrl(TYPE_URL_COSMOS_BANK_MSG_SEND)
             .setValue(message.toByteString())
             .build()
     }
@@ -123,11 +149,11 @@ object TxBuilder {
                 TxOuterClass.Fee.newBuilder()
                     .setGasLimit(gasLimit)
                     .apply {
-                        feeAmount?.let {
+                        if (feeAmount != null && feeAmount > BigInteger.ZERO) {
                             addAmount(
                                 CoinOuterClass.Coin.newBuilder()
                                     .setDenom(feeDenom)
-                                    .setAmount(it.toString())
+                                    .setAmount(feeAmount.toString())
                             )
                         }
                     }

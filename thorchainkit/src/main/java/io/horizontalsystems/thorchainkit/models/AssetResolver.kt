@@ -7,6 +7,6 @@ interface AssetResolver {
     val nativeDenom: String
     val decimals: Int
 
-    fun assetFor(denom: String): Asset
-    fun denomFor(asset: Asset): String
+    fun assetFor(denom: String): Asset?
+    fun denomFor(asset: Asset): String?
 }

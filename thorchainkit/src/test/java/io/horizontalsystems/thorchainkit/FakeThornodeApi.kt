@@ -6,6 +6,9 @@ import io.horizontalsystems.thorchainkit.network.BalancesResponse
 import io.horizontalsystems.thorchainkit.network.BroadcastRequest
 import io.horizontalsystems.thorchainkit.network.BroadcastResponse
 import io.horizontalsystems.thorchainkit.network.ConstantsResponse
+import io.horizontalsystems.thorchainkit.network.CosmosTxSearchResponse
+import io.horizontalsystems.thorchainkit.network.FeemarketGasPricesResponse
+import io.horizontalsystems.thorchainkit.network.LatestBlockResponse
 import io.horizontalsystems.thorchainkit.network.NodeInfoResponse
 import io.horizontalsystems.thorchainkit.network.ThornodeApi
 import io.horizontalsystems.thorchainkit.network.TxByHashResponse
@@ -38,6 +41,20 @@ open class FakeThornodeApi : ThornodeApi {
 
     override suspend fun transaction(hash: String): TxByHashResponse =
         throw NotImplementedError("transaction")
+
+    override suspend fun latestBlock(): LatestBlockResponse =
+        throw NotImplementedError("latestBlock")
+
+    override suspend fun feemarketGasPrices(): FeemarketGasPricesResponse =
+        throw NotImplementedError("feemarketGasPrices")
+
+    override suspend fun searchTransactions(
+        query: String,
+        limit: Int,
+        page: Int,
+        orderBy: String
+    ): CosmosTxSearchResponse =
+        throw NotImplementedError("searchTransactions")
 
     companion object {
         fun httpException(code: Int): HttpException =

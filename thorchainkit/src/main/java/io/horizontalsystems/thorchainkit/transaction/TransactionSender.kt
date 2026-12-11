@@ -30,11 +30,26 @@ class TransactionSender internal constructor(
     private val sendMutex = Mutex()
 
     suspend fun send(to: Address, amount: BigInteger, denom: String, memo: String?, signer: Signer): String {
+        if (network.isStandardCosmos) {
+            val message = TxBuilder.cosmosBankMsgSend(address, to, amount, denom)
+            return signAndBroadcast(
+                messages = listOf(message),
+                memo = memo ?: "",
+                gasLimit = TxBuilder.COSMOS_GAS_LIMIT,
+                signer = signer,
+                includeFee = true
+            )
+        }
+
         val message = TxBuilder.msgSend(address, to, amount, denom)
         return signAndBroadcast(listOf(message), memo ?: "", TxBuilder.DEFAULT_GAS_LIMIT, signer)
     }
 
     suspend fun deposit(asset: Asset, amount: BigInteger, memo: String, signer: Signer): String {
+        if (network.isStandardCosmos) {
+            throw UnsupportedOperationException("MsgDeposit is not supported on ${network.name}")
+        }
+
         val message = TxBuilder.msgDeposit(asset, amount, memo, address)
         return signAndBroadcast(listOf(message), "", TxBuilder.DEPOSIT_GAS_LIMIT, signer)
     }
@@ -43,7 +58,8 @@ class TransactionSender internal constructor(
         messages: List<com.google.protobuf.Any>,
         memo: String,
         gasLimit: Long,
-        signer: Signer
+        signer: Signer,
+        includeFee: Boolean = false
     ): String = sendMutex.withLock {
         val signerAddress = Address(address.prefix, io.horizontalsystems.hdwalletkit.Utils.sha256Hash160(signer.publicKey))
         if (signerAddress != address) {
@@ -52,6 +68,8 @@ class TransactionSender internal constructor(
 
         val account = thornodeApiProvider.fetchAccount(address)
             ?: throw SendError.AccountNotFound()
+
+        val feeAmount = if (includeFee) thornodeApiProvider.fetchNativeTxFee() else null
 
         val txRaw = TxBuilder.buildSigned(
             messages = messages,
@@ -62,6 +80,7 @@ class TransactionSender internal constructor(
             // cannot make the kit sign a transaction valid on a different network
             chainId = network.chainId,
             gasLimit = gasLimit,
+            feeAmount = feeAmount,
             feeDenom = network.assetResolver.nativeDenom,
             signer = signer
         )

@@ -24,6 +24,7 @@ data class Transaction(
         get() = status == STATUS_FAILED
 
     companion object {
+        const val STATUS_SUCCESS = "success"
         const val STATUS_PENDING = "pending"
         const val STATUS_FAILED = "failed"
         const val TYPE_FAILED = "failed"

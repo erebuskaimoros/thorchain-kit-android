@@ -6,9 +6,9 @@ import io.horizontalsystems.thorchainkit.database.TransactionSyncerStorage
 import io.horizontalsystems.thorchainkit.models.CoinTransfer
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.network.ActionTx
+import io.horizontalsystems.thorchainkit.network.HistoryProvider
 import io.horizontalsystems.thorchainkit.network.InvalidProviderResponse
 import io.horizontalsystems.thorchainkit.network.MidgardAction
-import io.horizontalsystems.thorchainkit.network.MidgardProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,7 +19,7 @@ import java.math.BigInteger
 
 class TransactionSyncer(
     private val address: String,
-    private val midgardProvider: MidgardProvider,
+    private val historyProvider: HistoryProvider,
     private val storage: TransactionSyncerStorage
 ) {
 
@@ -139,14 +139,18 @@ class TransactionSyncer(
         var exhausted = false
 
         for (page in 0 until MAX_PAGES) {
-            val (actions, token) = midgardProvider.fetchActions(address, PAGE_LIMIT, nextPageToken)
-            val transactions = actions.mapNotNull { fromMidgardAction(it) }
+            val result = historyProvider.fetchTransactions(address, PAGE_LIMIT, nextPageToken)
+            val transactions = result.transactions
 
             updated.addAll(transactions)
 
-            reachedSynced = transactions.any { it.timestamp <= lastSyncedTimestamp && !it.isPending }
-            nextPageToken = token
-            exhausted = token == null || actions.isEmpty()
+            reachedSynced = if (result.coveredThroughTimestamp != null) {
+                result.coveredThroughTimestamp <= lastSyncedTimestamp
+            } else {
+                transactions.any { it.timestamp <= lastSyncedTimestamp && !it.isPending }
+            }
+            nextPageToken = result.nextPageToken
+            exhausted = result.nextPageToken == null || result.rawCount == 0
 
             if (reachedSynced || exhausted) break
         }
@@ -186,12 +190,12 @@ class TransactionSyncer(
         val updated = mutableListOf<Transaction>()
 
         for (page in 0 until MAX_PAGES) {
-            val (actions, next) = midgardProvider.fetchActions(address, PAGE_LIMIT, token)
+            val result = historyProvider.fetchTransactions(address, PAGE_LIMIT, token)
 
-            updated.addAll(actions.mapNotNull { fromMidgardAction(it) })
+            updated.addAll(result.transactions)
 
-            token = next
-            if (next == null || actions.isEmpty()) {
+            token = result.nextPageToken
+            if (result.nextPageToken == null || result.rawCount == 0) {
                 token = null
                 break
             }
@@ -220,9 +224,7 @@ class TransactionSyncer(
         val refreshed = mutableListOf<Transaction>()
 
         stale.forEach { pending ->
-            val (actions, _) = midgardProvider.fetchActions(address, limit = 10, txId = pending.hash)
-
-            actions.mapNotNull { fromMidgardAction(it) }
+            historyProvider.fetchTransactionsByHash(address, pending.hash)
                 .filter { it.hash.equals(pending.hash, ignoreCase = true) }
                 // normalize to the stored hash: it is the primary key, and a REPLACE
                 // under different casing would duplicate the row instead of updating it

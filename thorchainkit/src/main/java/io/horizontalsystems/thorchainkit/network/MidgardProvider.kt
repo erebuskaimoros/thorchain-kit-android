@@ -1,5 +1,7 @@
 package io.horizontalsystems.thorchainkit.network
 
+import io.horizontalsystems.thorchainkit.models.Transaction
+import io.horizontalsystems.thorchainkit.sync.TransactionSyncer
 import kotlinx.coroutines.CancellationException
 import retrofit2.HttpException
 import retrofit2.Retrofit
@@ -11,7 +13,28 @@ import java.net.URL
 // same JVM signature
 class MidgardProvider internal constructor(
     private val apis: List<MidgardApi>
-) {
+) : HistoryProvider {
+
+    override suspend fun fetchTransactions(
+        address: String,
+        limit: Int,
+        nextPageToken: String?
+    ): HistoryPage {
+        val (actions, token) = fetchActions(address, limit, nextPageToken)
+        return HistoryPage(
+            transactions = actions.mapNotNull { TransactionSyncer.fromMidgardAction(it) },
+            nextPageToken = token,
+            rawCount = actions.size
+        )
+    }
+
+    override suspend fun fetchTransactionsByHash(
+        address: String,
+        txHash: String
+    ): List<Transaction> {
+        val (actions, _) = fetchActions(address, limit = 10, txId = txHash)
+        return actions.mapNotNull { TransactionSyncer.fromMidgardAction(it) }
+    }
 
     suspend fun fetchActions(
         address: String,

@@ -8,6 +8,8 @@ import io.horizontalsystems.thorchainkit.models.Address
 import io.horizontalsystems.thorchainkit.models.Asset
 import io.horizontalsystems.thorchainkit.models.Transaction
 import io.horizontalsystems.thorchainkit.network.ConnectionManager
+import io.horizontalsystems.thorchainkit.network.CosmosHistoryProvider
+import io.horizontalsystems.thorchainkit.network.HistoryProvider
 import io.horizontalsystems.thorchainkit.network.MidgardProvider
 import io.horizontalsystems.thorchainkit.network.Network
 import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
@@ -235,14 +237,18 @@ class ThorchainKit private constructor(
         ): ThorchainKit {
             require(address.prefix == network.addressPrefix) { "Address prefix mismatch: ${address.prefix}" }
 
-            val thornodeApiProvider = ThornodeApiProvider.create(thornodeUrls, network.protocolPath)
-            val midgardProvider = MidgardProvider.create(midgardUrls)
+            val thornodeApiProvider = ThornodeApiProvider.create(thornodeUrls, network)
+            val historyProvider: HistoryProvider = if (network.isStandardCosmos) {
+                CosmosHistoryProvider(thornodeApiProvider, network.assetResolver)
+            } else {
+                MidgardProvider.create(midgardUrls)
+            }
 
             val mainDatabase = ThorchainDatabaseManager.getMainDatabase(context, network, walletId)
             val storage = Storage(mainDatabase)
 
             val balanceManager = BalanceManager(storage, network)
-            val transactionSyncer = TransactionSyncer(address.toString(), midgardProvider, storage)
+            val transactionSyncer = TransactionSyncer(address.toString(), historyProvider, storage)
             val syncTimer = SyncTimer(syncInterval, ConnectionManager(context))
             val syncer = Syncer(address, syncTimer, thornodeApiProvider, balanceManager, transactionSyncer, storage)
             val transactionSender = TransactionSender(address, network, thornodeApiProvider)
