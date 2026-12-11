@@ -14,6 +14,8 @@ import java.math.BigInteger
 import java.math.RoundingMode
 import java.net.URL
 import java.util.Base64
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 
 // the api list is the injection point for tests; real instances come from `create`.
 // it cannot be a second constructor: List<URL> and List<ThornodeApi> erase to the
@@ -25,6 +27,22 @@ class ThornodeApiProvider internal constructor(
     private val isStandardCosmos: Boolean = false,
     private val expectedChainId: String? = null
 ) {
+
+    // Endpoints observed serving a mismatched chain_id on standard Cosmos networks are excluded
+    // from all subsequent calls so a misconfigured node cannot answer balances, account, feemarket,
+    // history, or broadcast requests.
+    private val rejectedApis = Collections.newSetFromMap(ConcurrentHashMap<ThornodeApi, Boolean>())
+
+    private fun activeApis(): List<ThornodeApi> {
+        if (apis.isEmpty()) {
+            throw IllegalStateException("No thornode providers configured")
+        }
+        val active = apis.filterNot { it in rejectedApis }
+        if (active.isEmpty()) {
+            throw InvalidProviderResponse("All providers rejected due to chain_id mismatch")
+        }
+        return active
+    }
 
     suspend fun fetchBalances(address: Address): List<DenomBalance> =
         withFailover { api ->
@@ -70,7 +88,7 @@ class ThornodeApiProvider internal constructor(
         }
 
     private suspend fun fetchCosmosTxFee(): BigInteger {
-        apis.forEach { api ->
+        activeApis().forEach { api ->
             try {
                 val response = api.feemarketGasPrices()
                 val fee = parseCosmosFeemarketFee(response.prices)
@@ -95,6 +113,7 @@ class ThornodeApiProvider internal constructor(
                 val chainId = header.chainId?.takeIf { it.isNotEmpty() }
                     ?: throw InvalidProviderResponse("latest block: missing chain_id")
                 if (expectedChainId != null && chainId != expectedChainId) {
+                    rejectedApis.add(api)
                     throw InvalidProviderResponse("latest block: chain_id mismatch: $chainId, expected: $expectedChainId")
                 }
                 val heightString = header.height
@@ -127,8 +146,13 @@ class ThornodeApiProvider internal constructor(
 
     suspend fun fetchChainId(): String =
         withFailover { api ->
-            api.nodeInfo().defaultNodeInfo?.network?.takeIf { it.isNotEmpty() }
+            val network = api.nodeInfo().defaultNodeInfo?.network?.takeIf { it.isNotEmpty() }
                 ?: throw InvalidProviderResponse("node_info: missing network")
+            if (isStandardCosmos && expectedChainId != null && network != expectedChainId) {
+                rejectedApis.add(api)
+                throw InvalidProviderResponse("node_info: chain_id mismatch: $network, expected: $expectedChainId")
+            }
+            network
         }
 
     // Broadcasting is not idempotent-safe to *report* on: the request can reach the node
@@ -140,11 +164,12 @@ class ThornodeApiProvider internal constructor(
     //    have been accepted, and reporting a plain failure invites a wallet-level retry
     //    that would be a second real payment
     suspend fun broadcast(txRaw: ByteArray): String {
+        val candidates = activeApis()
         val expectedHash = TxBuilder.txHash(txRaw)
         val request = BroadcastRequest(txBytes = Base64.getEncoder().encodeToString(txRaw))
         var ambiguousError: Throwable? = null
 
-        apis.forEach { api ->
+        candidates.forEach { api ->
             try {
                 val response = api.broadcast(request).txResponse
                     ?: throw InvalidProviderResponse("broadcast: missing tx_response")
@@ -264,9 +289,10 @@ class ThornodeApiProvider internal constructor(
     }
 
     private suspend fun <T> withFailover(block: suspend (ThornodeApi) -> T): T {
+        val candidates = activeApis()
         var lastError: Throwable? = null
 
-        apis.forEach { api ->
+        candidates.forEach { api ->
             try {
                 return block(api)
             } catch (error: HttpException) {

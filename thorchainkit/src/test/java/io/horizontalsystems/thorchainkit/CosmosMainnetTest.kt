@@ -28,6 +28,7 @@ import io.horizontalsystems.thorchainkit.network.FeemarketGasPricesResponse
 import io.horizontalsystems.thorchainkit.network.InvalidProviderResponse
 import io.horizontalsystems.thorchainkit.network.LatestBlockResponse
 import io.horizontalsystems.thorchainkit.network.Network
+import io.horizontalsystems.thorchainkit.network.NodeInfoResponse
 import io.horizontalsystems.thorchainkit.network.ThornodeApiProvider
 import io.horizontalsystems.thorchainkit.network.TxByHashResponse
 import io.horizontalsystems.thorchainkit.network.TxResponse
@@ -43,6 +44,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import retrofit2.HttpException
 import java.io.IOException
 import java.math.BigInteger
 import java.net.URL
@@ -875,7 +877,12 @@ class CosmosMainnetTest {
                 page: Int,
                 orderBy: String
             ): CosmosTxSearchResponse {
-                if (page > 1) throw httpException(400)
+                if (page > 1) {
+                    throw httpException(
+                        400,
+                        """{"code":3,"message":"page should be within [1, 1] range, given 2"}"""
+                    )
+                }
                 if (query.startsWith("message.sender=")) {
                     return CosmosTxSearchResponse(txResponses = emptyList(), total = "0")
                 }
@@ -1302,6 +1309,263 @@ class CosmosMainnetTest {
             }
             assertThrows(IllegalArgumentException::class.java) {
                 runBlocking { cosmosProvider(FakeThornodeApi()).fetchCosmosTransactions(injected) }
+            }
+        }
+    }
+
+    @Test
+    fun wrongChainEndpoint_excludedFromAllSubsequentHubCallsAndThrowsWhenAllRejected() {
+        var wrongLatestBlockCalls = 0
+        var wrongBalancesCalls = 0
+        var wrongAccountCalls = 0
+        var wrongSearchCalls = 0
+        var wrongFeeCalls = 0
+        var wrongBroadcastCalls = 0
+
+        val wrongChainApi = object : FakeThornodeApi() {
+            override suspend fun latestBlock(): LatestBlockResponse {
+                wrongLatestBlockCalls++
+                return LatestBlockResponse(
+                    LatestBlockResponse.Block(
+                        LatestBlockResponse.Header(chainId = "osmosis-1", height = "24567890")
+                    )
+                )
+            }
+
+            override suspend fun balances(address: String, limit: Int): BalancesResponse {
+                wrongBalancesCalls++
+                return BalancesResponse(listOf(CoinResponse("uatom", "999999999")))
+            }
+
+            override suspend fun account(address: String): AccountResponse {
+                wrongAccountCalls++
+                return AccountResponse(
+                    JsonParser.parseString(
+                        """{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"$expectedAddress","account_number":"999","sequence":"999"}"""
+                    ).asJsonObject
+                )
+            }
+
+            override suspend fun searchTransactions(
+                query: String,
+                limit: Int,
+                page: Int,
+                orderBy: String
+            ): CosmosTxSearchResponse {
+                wrongSearchCalls++
+                return CosmosTxSearchResponse(txResponses = emptyList(), total = "0")
+            }
+
+            override suspend fun feemarketGasPrices(): FeemarketGasPricesResponse {
+                wrongFeeCalls++
+                return FeemarketGasPricesResponse(listOf(CoinResponse("uatom", "1.0")))
+            }
+
+            override suspend fun broadcast(request: BroadcastRequest): BroadcastResponse {
+                wrongBroadcastCalls++
+                val raw = Base64.getDecoder().decode(request.txBytes)
+                return BroadcastResponse(TxResponse("0", TxBuilder.txHash(raw), null, 0, null))
+            }
+        }
+
+        var goodBalancesCalls = 0
+        var goodAccountCalls = 0
+        var goodSearchCalls = 0
+        var goodFeeCalls = 0
+        var goodBroadcastCalls = 0
+
+        val healthyApi = object : FakeThornodeApi() {
+            override suspend fun latestBlock(): LatestBlockResponse =
+                LatestBlockResponse(
+                    LatestBlockResponse.Block(
+                        LatestBlockResponse.Header(chainId = "cosmoshub-4", height = "24567890")
+                    )
+                )
+
+            override suspend fun balances(address: String, limit: Int): BalancesResponse {
+                goodBalancesCalls++
+                return BalancesResponse(listOf(CoinResponse("uatom", "42000")))
+            }
+
+            override suspend fun account(address: String): AccountResponse {
+                goodAccountCalls++
+                return AccountResponse(
+                    JsonParser.parseString(
+                        """{"@type":"/cosmos.auth.v1beta1.BaseAccount","address":"$expectedAddress","account_number":"42","sequence":"7"}"""
+                    ).asJsonObject
+                )
+            }
+
+            override suspend fun searchTransactions(
+                query: String,
+                limit: Int,
+                page: Int,
+                orderBy: String
+            ): CosmosTxSearchResponse {
+                goodSearchCalls++
+                return CosmosTxSearchResponse(txResponses = emptyList(), total = "0")
+            }
+
+            override suspend fun feemarketGasPrices(): FeemarketGasPricesResponse {
+                goodFeeCalls++
+                return FeemarketGasPricesResponse(listOf(CoinResponse("uatom", "0.02")))
+            }
+
+            override suspend fun broadcast(request: BroadcastRequest): BroadcastResponse {
+                goodBroadcastCalls++
+                val raw = Base64.getDecoder().decode(request.txBytes)
+                return BroadcastResponse(TxResponse("0", TxBuilder.txHash(raw), null, 0, null))
+            }
+        }
+
+        val provider = cosmosProvider(wrongChainApi, healthyApi)
+
+        // First latestBlock catches wrongChainApi and fails over to healthyApi
+        assertEquals(24_567_890L, runBlocking { provider.fetchLastBlockHeight() })
+        assertEquals(1, wrongLatestBlockCalls)
+
+        // All subsequent calls must bypass wrongChainApi completely and go straight to healthyApi
+        val balances = runBlocking { provider.fetchBalances(fromAddress) }
+        assertEquals(BigInteger.valueOf(42_000), balances.single().amount)
+        val account = runBlocking { provider.fetchAccount(fromAddress) }!!
+        assertEquals(42L, account.accountNumber)
+        runBlocking { provider.searchCosmosTransactions("transfer.recipient='$expectedAddress'") }
+        assertEquals(BigInteger.valueOf(6_000), runBlocking { provider.fetchNativeTxFee() })
+        val txRaw = byteArrayOf(1, 2, 3, 4)
+        assertEquals(TxBuilder.txHash(txRaw), runBlocking { provider.broadcast(txRaw) })
+
+        assertEquals(0, wrongBalancesCalls)
+        assertEquals(0, wrongAccountCalls)
+        assertEquals(0, wrongSearchCalls)
+        assertEquals(0, wrongFeeCalls)
+        assertEquals(0, wrongBroadcastCalls)
+        assertEquals(1, goodBalancesCalls)
+        assertEquals(1, goodAccountCalls)
+        assertEquals(1, goodSearchCalls)
+        assertEquals(1, goodFeeCalls)
+        assertEquals(1, goodBroadcastCalls)
+
+        // fetchChainId also excludes mismatched endpoint on standard Cosmos
+        var wrongNodeInfoCalls = 0
+        val wrongNodeInfoApi = object : FakeThornodeApi() {
+            override suspend fun nodeInfo(): NodeInfoResponse {
+                wrongNodeInfoCalls++
+                return NodeInfoResponse(NodeInfoResponse.DefaultNodeInfo(network = "juno-1"))
+            }
+        }
+        val goodNodeInfoApi = object : FakeThornodeApi() {
+            override suspend fun nodeInfo(): NodeInfoResponse =
+                NodeInfoResponse(NodeInfoResponse.DefaultNodeInfo(network = "cosmoshub-4"))
+        }
+        val nodeInfoProvider = cosmosProvider(wrongNodeInfoApi, goodNodeInfoApi)
+        assertEquals("cosmoshub-4", runBlocking { nodeInfoProvider.fetchChainId() })
+        assertEquals("cosmoshub-4", runBlocking { nodeInfoProvider.fetchChainId() })
+        assertEquals(1, wrongNodeInfoCalls)
+
+        // When ALL endpoints are rejected, every subsequent Hub call throws InvalidProviderResponse
+        var soloWrongCalls = 0
+        val soloWrongApi = object : FakeThornodeApi() {
+            override suspend fun latestBlock(): LatestBlockResponse {
+                soloWrongCalls++
+                return LatestBlockResponse(
+                    LatestBlockResponse.Block(
+                        LatestBlockResponse.Header(chainId = "osmosis-1", height = "100")
+                    )
+                )
+            }
+        }
+        val soloProvider = cosmosProvider(soloWrongApi)
+        assertThrows(InvalidProviderResponse::class.java) {
+            runBlocking { soloProvider.fetchLastBlockHeight() }
+        }
+        assertEquals(1, soloWrongCalls)
+
+        val balancesErr = assertThrows(InvalidProviderResponse::class.java) {
+            runBlocking { soloProvider.fetchBalances(fromAddress) }
+        }
+        assertEquals("All providers rejected due to chain_id mismatch", balancesErr.message)
+        val feeErr = assertThrows(InvalidProviderResponse::class.java) {
+            runBlocking { soloProvider.fetchNativeTxFee() }
+        }
+        assertEquals("All providers rejected due to chain_id mismatch", feeErr.message)
+        val broadcastErr = assertThrows(InvalidProviderResponse::class.java) {
+            runBlocking { soloProvider.broadcast(txRaw) }
+        }
+        assertEquals("All providers rejected due to chain_id mismatch", broadcastErr.message)
+        assertEquals(1, soloWrongCalls)
+    }
+
+    @Test
+    fun cosmosHistory_http400OutOfRangeExhaustsOnlyExplicitCometBftErrorAndRethrowsGeneric400() {
+        // 1. Explicit CometBFT out-of-range page error on page > 1 exhausts stream cleanly
+        val outOfRangeApi = object : FakeThornodeApi() {
+            override suspend fun searchTransactions(
+                query: String,
+                limit: Int,
+                page: Int,
+                orderBy: String
+            ): CosmosTxSearchResponse {
+                throw httpException(
+                    400,
+                    """{"code":3,"message":"page should be within [1, 2] range, given 3"}"""
+                )
+            }
+        }
+        val exhaustedPage = runBlocking {
+            CosmosHistoryProvider(cosmosProvider(outOfRangeApi))
+                .fetchTransactions(expectedAddress, limit = 50, nextPageToken = "r:3,s:0")
+        }
+        assertTrue(exhaustedPage.transactions.isEmpty())
+        assertNull(exhaustedPage.nextPageToken)
+
+        // 2. Generic HTTP 400 on page > 1 (gateway / malformed error) MUST throw HttpException
+        //    and MUST NOT clear an unfinished backfill cursor
+        val generic400Api = object : FakeThornodeApi() {
+            override suspend fun searchTransactions(
+                query: String,
+                limit: Int,
+                page: Int,
+                orderBy: String
+            ): CosmosTxSearchResponse {
+                if (page == 1) {
+                    return CosmosTxSearchResponse(txResponses = emptyList(), total = "0")
+                }
+                throw httpException(400, """{"error":"bad gateway / invalid request"}""")
+            }
+        }
+        val genericErr = assertThrows(HttpException::class.java) {
+            runBlocking {
+                CosmosHistoryProvider(cosmosProvider(generic400Api))
+                    .fetchTransactions(expectedAddress, limit = 50, nextPageToken = "r:2,s:0")
+            }
+        }
+        assertEquals(400, genericErr.code())
+
+        // Verify TransactionSyncer preserves the unfinished backfill cursor on generic 400
+        val storage = InMemorySyncerStorage().apply {
+            syncTimestamp = Instant.parse("2026-12-11T05:00:00Z").epochSecond
+            backfillToken = "r:2,s:0"
+        }
+        val syncer = TransactionSyncer(expectedAddress, CosmosHistoryProvider(cosmosProvider(generic400Api)), storage)
+        runBlocking { syncer.sync() }
+        assertTrue(syncer.syncState is SyncState.NotSynced)
+        assertEquals("r:2,s:0", storage.backfillToken)
+
+        // 3. Empty-body HTTP 400 on page > 1 is also rethrown (never treated as exhaustion)
+        val emptyBody400Api = object : FakeThornodeApi() {
+            override suspend fun searchTransactions(
+                query: String,
+                limit: Int,
+                page: Int,
+                orderBy: String
+            ): CosmosTxSearchResponse {
+                throw httpException(400, "")
+            }
+        }
+        assertThrows(HttpException::class.java) {
+            runBlocking {
+                CosmosHistoryProvider(cosmosProvider(emptyBody400Api))
+                    .fetchTransactions(expectedAddress, limit = 50, nextPageToken = "r:2,s:0")
             }
         }
     }

@@ -144,8 +144,9 @@ class CosmosHistoryProvider(
             }
         } catch (error: HttpException) {
             // CometBFT/Cosmos LCD rejects out-of-range pages (e.g. page > maxPage) with 400.
-            // If we are past page 1, treat this stream as exhausted rather than failing sync.
-            if (page > 1 && error.code() == 400) {
+            // Only treat HTTP 400 past page 1 as exhausted when the error explicitly reports an
+            // out-of-range page; rethrow generic 400s so unfinished backfill cursors are preserved.
+            if (page > 1 && isOutOfRangePageError(error)) {
                 return DirectionPage.EXHAUSTED
             }
             throw error
@@ -168,6 +169,26 @@ class CosmosHistoryProvider(
     companion object {
         private const val ORDER_BY_DESC = "ORDER_BY_DESC"
         private const val TYPE_SEND = "send"
+
+        private val OUT_OF_RANGE_PAGE_INDICATORS = listOf(
+            "page should be within",
+            "out of range",
+            "exceeds",
+            "page number",
+            "greater than"
+        )
+
+        internal fun isOutOfRangePageError(error: HttpException): Boolean {
+            if (error.code() != 400) return false
+            val bodyText = runCatching {
+                val errorBody = error.response()?.errorBody() ?: return@runCatching ""
+                val source = errorBody.source()
+                source.request(8_192)
+                source.buffer.clone().readUtf8()
+            }.getOrDefault("")
+            val combined = "$bodyText ${error.message().orEmpty()}".lowercase()
+            return OUT_OF_RANGE_PAGE_INDICATORS.any { combined.contains(it) }
+        }
 
         internal fun requireSafeQueryAddress(address: String) {
             require(address.isNotEmpty() && address.all { it in 'a'..'z' || it in '0'..'9' }) {
